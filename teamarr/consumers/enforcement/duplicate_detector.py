@@ -11,11 +11,72 @@ See ``tests/test_duplicate_detector.py`` for the full behavioral contract
 this module implements.
 """
 
+import re
 from itertools import combinations
 
 from rapidfuzz import fuzz
 
 from teamarr.utilities.fuzzy_match import normalize_text
+
+# A token made up entirely of digits ("9", "00", "2024") is time-shaped, not
+# content-shaped -- see _has_matchup_signal.
+_DIGIT_TOKEN_RE = re.compile(r"^\d+$")
+_AM_PM_TOKENS = frozenset({"am", "pm"})
+
+# A single leftover token this short (after stripping league/sport/time
+# tokens) is treated as noise (e.g. a stray "vs", "v", "at", or a bare
+# league acronym that wasn't recognized as such) rather than real content.
+_SHORT_TOKEN_MAX_LENGTH = 3
+
+
+def _has_matchup_signal(channel: dict) -> bool:
+    """Does this channel's name carry any real matchup content?
+
+    Some feeds (tennis is the motivating case) name channels after the
+    league and start time only -- "ATP | - 9:00 PM" -- with no player or
+    team names at all. Every concurrent channel from that feed then looks
+    identical to every other one under fuzzy matching, regardless of which
+    two real matches they actually represent. Similarity between two such
+    contentless names is meaningless: it isn't measuring anything about
+    the underlying event, just the shared league/time boilerplate. So
+    before pairing, a channel whose name has nothing distinguishing left
+    once that boilerplate is stripped is excluded from comparison
+    entirely, rather than being scored against every other channel.
+
+    Stripped as boilerplate:
+      - each channel's own ``sport`` and ``league`` words (already-known
+        context, not distinguishing content -- deliberately generic, not
+        hardcoded to any one sport)
+      - time-like tokens: purely-numeric tokens (hour/minute digits) and
+        "am"/"pm"
+
+    What's left is "signal" unless it's empty, or a single token no
+    longer than ``_SHORT_TOKEN_MAX_LENGTH`` characters (a lone connector
+    word or unrecognized acronym isn't real content either). A single
+    longer leftover token (e.g. one team name with no opponent listed) IS
+    treated as signal.
+    """
+    tokens = normalize_text(channel.get("name") or "").split()
+
+    boilerplate: set[str] = set()
+    for key in ("sport", "league"):
+        value = channel.get(key)
+        if value:
+            boilerplate.update(normalize_text(str(value)).split())
+
+    remaining = [
+        token
+        for token in tokens
+        if token not in boilerplate
+        and token not in _AM_PM_TOKENS
+        and not _DIGIT_TOKEN_RE.match(token)
+    ]
+
+    if not remaining:
+        return False
+    if len(remaining) == 1 and len(remaining[0]) <= _SHORT_TOKEN_MAX_LENGTH:
+        return False
+    return True
 
 
 def _windows_overlap_or_unavailable(channel_a: dict, channel_b: dict) -> bool:
@@ -39,14 +100,21 @@ def _windows_overlap_or_unavailable(channel_a: dict, channel_b: dict) -> bool:
 
 def find_suspect_duplicates(
     channels: list[dict],
-    threshold: float = 85.0,
+    threshold: float = 88.0,
 ) -> list[dict]:
     """Find pairs of channels that are probably duplicates of the same event.
 
     Each input channel is a dict with keys ``id``, ``name``, ``sport``,
-    ``league`` (accepted but not used in the decision), ``event_start``,
-    ``event_end``, ``event_id``. Two channels are two-way compared and a pair
-    is flagged iff ALL of:
+    ``league`` (used in the eligibility pre-filter below, not in the
+    pairwise decision itself), ``event_start``, ``event_end``, ``event_id``.
+
+    Before pairing, each channel is checked by ``_has_matchup_signal``: a
+    channel whose name carries no real matchup content (e.g. league +
+    start-time-only names like "ATP | - 9:00 PM") is excluded from ALL
+    comparisons -- similarity between two contentless names is meaningless.
+
+    Of the remaining, eligible channels, two are two-way compared and a
+    pair is flagged iff ALL of:
 
     1. event_id: not (both non-None AND equal). None never counts as equal
        to anything, including another None.
@@ -72,7 +140,9 @@ def find_suspect_duplicates(
     """
     results: list[dict] = []
 
-    for channel_a, channel_b in combinations(channels, 2):
+    eligible_channels = [channel for channel in channels if _has_matchup_signal(channel)]
+
+    for channel_a, channel_b in combinations(eligible_channels, 2):
         event_id_a = channel_a.get("event_id")
         event_id_b = channel_b.get("event_id")
         if event_id_a is not None and event_id_a == event_id_b:

@@ -11,7 +11,7 @@ logging/reporting) -- it does NOT auto-merge anything.
 CONTRACT (as implemented by ``teamarr.consumers.enforcement.duplicate_detector``)
 --------------------------------------------------------------------------
 
-``find_suspect_duplicates(channels, threshold=85.0) -> list[dict]``
+``find_suspect_duplicates(channels, threshold=88.0) -> list[dict]``
 
 Each input channel is a dict::
 
@@ -26,8 +26,25 @@ Each input channel is a dict::
     }
 
 ``league`` is accepted (part of the channel shape used elsewhere in the
-codebase) but is NOT part of the flagging decision -- only ``sport`` is.
-Two channels are two-way compared and a pair is flagged iff ALL of:
+codebase) but is NOT part of the pairwise flagging decision -- only
+``sport`` is. (``league``, along with ``sport``, IS used in the
+no-matchup-signal ELIGIBILITY pre-filter below, which runs before any
+pairwise comparison.)
+
+**0. eligibility pre-filter (no-matchup-signal guard)**: before pairing,
+each channel's name is normalized, then its own ``sport`` and ``league``
+words and any time-like tokens (digits, "am"/"pm") are stripped from it. A
+channel whose name has nothing left after that -- or only a single short
+(<=3 char) leftover token -- carries no matchup signal (nothing
+distinguishes it from any other concurrent channel in the same
+league/sport) and is excluded from ALL pairing, full stop. This exists
+because similarity between two contentless names is meaningless: e.g.
+tennis channels named "ATP | - 9:00 PM" (league + start time, no player
+names) all look identical to each other under fuzzy matching regardless of
+which two real matches they represent.
+
+Only channels that pass the eligibility pre-filter are compared. Two
+channels are two-way compared and a pair is flagged iff ALL of:
 
 1. **event_id**: not (both non-None AND equal). i.e. a pair sharing the
    same non-None ``event_id`` is NEVER flagged (legitimate multi-stream
@@ -299,7 +316,7 @@ def test_similarity_below_threshold_not_flagged():
 
 
 def test_custom_threshold_is_respected():
-    """The default threshold (85.0) rejects a mid-similarity pair, but a
+    """The default threshold (88.0) rejects a mid-similarity pair, but a
     caller-supplied lower threshold accepts it."""
     a = _channel(1, "Lakers vs Celtics", event_id="evt-1")
     b = _channel(2, "Warriors vs Nuggets", event_id="evt-2")
@@ -378,3 +395,95 @@ def test_empty_list_returns_empty_list():
 def test_single_channel_returns_empty_list():
     a = _channel(1, "Lakers vs Celtics", event_id="evt-1")
     assert find_suspect_duplicates([a]) == []
+
+
+# ==================================================== no-matchup-signal guard
+#
+# Production data (first reconciliation cycle, validated): tennis channels
+# are named like "ATP | - 9:00 PM" -- league + start time, NO player names.
+# Every concurrent tennis channel looks identical under fuzzy matching (303
+# of 317 false positives in that cycle were this class, some scoring 100.0
+# similarity). A channel name with no matchup signal -- nothing left once
+# league/sport tokens and time-like tokens (digits, am/pm) are stripped --
+# is excluded from pairing entirely: similarity between two contentless
+# names is meaningless, since it isn't measuring anything about the
+# underlying event.
+
+
+def test_contentless_time_only_name_not_flagged_even_at_high_similarity():
+    """'ATP | - 9:00 PM' vs 'ATP | - 10:00 PM': after stripping the league
+    token ('atp') and the time tokens ('9'/'10'/'00'/'pm'), nothing real is
+    left on either side. Guard excludes both from pairing, so this is never
+    flagged -- even though raw token_set_ratio similarity here is ~90,
+    comfortably over threshold."""
+    a = _channel(1, "ATP | - 9:00 PM", sport="Tennis", league="ATP", event_id="evt-1")
+    b = _channel(2, "ATP | - 10:00 PM", sport="Tennis", league="ATP", event_id="evt-2")
+
+    assert find_suspect_duplicates([a, b]) == []
+
+
+def test_contentless_channel_excluded_even_when_paired_with_real_name():
+    """The guard excludes a contentless channel from ALL pairing, not just
+    contentless-vs-contentless -- pairing it against a channel that DOES
+    have real content must not resurrect it."""
+    a = _channel(1, "ATP | - 9:00 PM", sport="Tennis", league="ATP", event_id="evt-1")
+    b = _channel(2, "Nadal vs Federer", sport="Tennis", league="ATP", event_id="evt-2")
+
+    assert find_suspect_duplicates([a, b]) == []
+
+
+def test_real_matchup_names_still_flagged_despite_league_and_time_tokens():
+    """The guard must not be so aggressive it blinds real duplicates: an
+    MLB pair with a league+time-decorated format ('MLB | Marlins vs Mets -
+    4:10 PM') still has real team names ('marlins', 'mets') left after
+    stripping the league/time tokens, so it remains eligible and gets
+    flagged like any other genuine duplicate."""
+    a = _channel(
+        1,
+        "MLB | Marlins vs Mets - 4:10 PM",
+        sport="Baseball",
+        league="MLB",
+        event_id="evt-1",
+    )
+    b = _channel(
+        2,
+        "Marlins v Mets - 4:10 PM (MLB)",
+        sport="Baseball",
+        league="MLB",
+        event_id="evt-2",
+    )
+
+    result = find_suspect_duplicates([a, b])
+    assert len(result) == 1
+
+
+def test_guard_does_not_affect_plain_team_name_channels():
+    """Sanity/regression: channel names with no league or time tokens at
+    all (the common case) are entirely unaffected by the guard."""
+    a = _channel(1, "Lakers vs Celtics", event_id="evt-1")
+    b = _channel(2, "LA Lakers v Boston Celtics", event_id="evt-2")
+
+    result = find_suspect_duplicates([a, b])
+    assert len(result) == 1
+
+
+# ============================================================ default threshold
+#
+# Production data (first reconciliation cycle): two Rookie-league pairs
+# sharing only generic tokens scored 85.4-87.x similarity -- clearing the
+# old default of 85.0 but not a tightened 88.0. Raising the default kills
+# that false-positive class while same-day true duplicates (typically much
+# higher similarity) remain detectable.
+
+
+def test_default_threshold_no_longer_flags_86_similarity_pair():
+    """'Rookie Classic Group Play' vs 'Rookie Classic Bracket Play' scores
+    ~86.4 similarity -- above the OLD default (85.0) but below the NEW
+    default (88.0). The default alone must now reject it; an explicit
+    threshold of 85.0 still accepts it (explicit thresholds are unaffected
+    by the default change)."""
+    a = _channel(1, "Rookie Classic Group Play", event_id="evt-1")
+    b = _channel(2, "Rookie Classic Bracket Play", event_id="evt-2")
+
+    assert find_suspect_duplicates([a, b]) == []
+    assert find_suspect_duplicates([a, b], threshold=85.0) != []

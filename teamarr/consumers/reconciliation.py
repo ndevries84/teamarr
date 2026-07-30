@@ -18,7 +18,7 @@ Actions:
 import logging
 import threading
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from sqlite3 import Connection
 from typing import Any
 
@@ -445,16 +445,31 @@ class ChannelReconciler:
         never break the rest of reconciliation, and the check is skipped
         entirely for the common case of fewer than 2 active channels.
 
-        Channel windows: managed_channels only stores a single event_date,
-        not a start/end range, so ``event_end`` is passed as None. Per
-        find_suspect_duplicates' contract that makes the window
-        "unavailable" and bypasses the overlap check (falls through to the
-        sport/event_id/similarity gates instead of using window overlap to
-        narrow candidates).
+        Channel windows: managed_channels only stores a single event_date
+        (start), not a start/end range. Passing ``event_end=None``
+        unconditionally would make find_suspect_duplicates treat every
+        channel's window as "unavailable" and bypass the overlap check for
+        EVERY pair -- which is exactly what happened before this fix, and
+        was validated as the single largest source of false positives in
+        production: 148 of 317 flagged pairs in the first reconciliation
+        cycle were the same teams on completely different days (some
+        scoring 100.0 similarity), caught only because the window gate that
+        should have ruled them out never actually ran. So a same-day
+        ``event_end`` is synthesized here -- ``event_date +
+        timedelta(hours=6)``, generous enough to cover any single sporting
+        event without merging genuinely different games on the same day --
+        letting the overlap gate do real work. This is a caller-side fix
+        for the caller's own data limitation (no stored event_end); it
+        deliberately does NOT change find_suspect_duplicates'/
+        duplicate_detector.py's general contract for missing windows
+        (still "unavailable" -> bypassed when either timestamp is None,
+        e.g. when event_date itself is missing).
         """
         issues: list[ReconciliationIssue] = []
 
         try:
+            from dateutil import parser as date_parser
+
             from teamarr.consumers.enforcement.duplicate_detector import (
                 find_suspect_duplicates,
             )
@@ -465,18 +480,29 @@ class ChannelReconciler:
                 return issues
 
             channels_by_id = {channel.id: channel for channel in channels}
-            candidates = [
-                {
-                    "id": channel.id,
-                    "name": channel.channel_name,
-                    "sport": channel.sport,
-                    "league": channel.league,
-                    "event_start": channel.event_date,
-                    "event_end": None,
-                    "event_id": channel.event_id,
-                }
-                for channel in channels
-            ]
+            candidates = []
+            for channel in channels:
+                event_start = None
+                event_end = None
+                if channel.event_date:
+                    try:
+                        event_start = date_parser.parse(str(channel.event_date))
+                        event_end = event_start + timedelta(hours=6)
+                    except (ValueError, TypeError, OverflowError):
+                        event_start = None
+                        event_end = None
+
+                candidates.append(
+                    {
+                        "id": channel.id,
+                        "name": channel.channel_name,
+                        "sport": channel.sport,
+                        "league": channel.league,
+                        "event_start": event_start,
+                        "event_end": event_end,
+                        "event_id": channel.event_id,
+                    }
+                )
 
             for pair in find_suspect_duplicates(candidates):
                 channel_a = channels_by_id.get(pair["channel_id_a"])
